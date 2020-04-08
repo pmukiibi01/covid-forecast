@@ -1,0 +1,25 @@
+covid_forecast_response:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: localhost
+      user: postgres
+      password: postgres
+      port: 5432
+      dbname: covid_forecast
+      schema: public
+      threads: 4
+      keepalives_idle: 0
+      search_path: "public,surveillance,forecasting,response"
+    prod:
+      type: postgres
+      host: "{{ env_var('DB_HOST', 'localhost') }}"
+      user: "{{ env_var('DB_USER', 'postgres') }}"
+      password: "{{ env_var('DB_PASSWORD', 'postgres') }}"
+      port: "{{ env_var('DB_PORT', 5432) }}"
+      dbname: "{{ env_var('DB_NAME', 'covid_forecast') }}"
+      schema: public
+      threads: 4
+      keepalives_idle: 0
+      search_path: "public,surveillance,forecasting,response"

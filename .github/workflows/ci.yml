@@ -1,0 +1,348 @@
+name: COVID-19 Surveillance System CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  PYTHON_VERSION: '3.9'
+  NODE_VERSION: '18'
+  POSTGRES_PASSWORD: postgres
+  POSTGRES_DB: covid_forecast_test
+
+jobs:
+  # Code Quality Checks
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install black flake8 mypy pytest pytest-cov
+        pip install -r requirements.txt
+    
+    - name: Code formatting check
+      run: black --check api/ models/ data_pipeline/ tests/
+    
+    - name: Lint with flake8
+      run: flake8 api/ models/ data_pipeline/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
+    
+    - name: Type checking with mypy
+      run: mypy api/ models/ --ignore-missing-imports
+
+  # Backend Tests
+  test-backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Cache pip dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+    
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run unit tests
+      run: |
+        python tests/run_tests.py --type unit
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+        REDIS_URL: redis://localhost:6379
+    
+    - name: Run integration tests
+      run: |
+        python tests/run_tests.py --type integration
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+        REDIS_URL: redis://localhost:6379
+    
+    - name: Generate coverage report
+      run: |
+        pytest --cov=api --cov=models --cov=data_pipeline --cov-report=xml --cov-report=html
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+        REDIS_URL: redis://localhost:6379
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.xml
+        flags: backend
+        name: backend-coverage
+
+  # Frontend Tests
+  test-frontend:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: dashboard/package-lock.json
+    
+    - name: Install dependencies
+      working-directory: ./dashboard
+      run: npm ci
+    
+    - name: Run linting
+      working-directory: ./dashboard
+      run: npm run lint || echo "Linting not configured"
+    
+    - name: Run tests
+      working-directory: ./dashboard
+      run: npm test -- --coverage --watchAll=false
+    
+    - name: Build application
+      working-directory: ./dashboard
+      run: npm run build
+      env:
+        REACT_APP_API_URL: http://localhost:8000
+
+  # Data Pipeline Tests
+  test-data-pipeline:
+    name: Data Pipeline Tests
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install dbt-core dbt-postgres great-expectations
+    
+    - name: Initialize database
+      run: |
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE EXTENSION IF NOT EXISTS postgis;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS surveillance;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS forecasting;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS response;"
+    
+    - name: Run dbt tests
+      run: |
+        cd data_pipeline
+        dbt deps
+        dbt run --profiles-dir .
+        dbt test --profiles-dir .
+      env:
+        DBT_PROFILES_DIR: data_pipeline
+        DBT_PROJECT_DIR: data_pipeline
+    
+    - name: Run Great Expectations tests
+      run: |
+        python data_pipeline/scripts/data_quality_check.py
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+
+  # Docker Build and Test
+  test-docker:
+    name: Docker Build Test
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Build API Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: Dockerfile.api
+        push: false
+        tags: covid-forecast-api:test
+    
+    - name: Build Dashboard Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: Dockerfile.dashboard
+        push: false
+        tags: covid-forecast-dashboard:test
+    
+    - name: Test Docker Compose
+      run: |
+        docker-compose config
+        docker-compose build
+        # Note: Full integration test would require more setup
+
+  # Security Scanning
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+    
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+  # Performance Tests
+  test-performance:
+    name: Performance Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run performance tests
+      run: |
+        python tests/run_tests.py --type performance
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+
+  # Deployment (on main branch)
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs: [lint, test-backend, test-frontend, test-data-pipeline, test-docker, security]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Deploy to staging
+      run: |
+        echo "Deploying to staging environment..."
+        # Add your deployment commands here
+        # Example: kubectl apply -f k8s/staging/
+    
+    - name: Run smoke tests
+      run: |
+        echo "Running smoke tests..."
+        # Add smoke test commands here
+    
+    - name: Deploy to production
+      if: success()
+      run: |
+        echo "Deploying to production environment..."
+        # Add production deployment commands here
+
+  # Notification
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    needs: [lint, test-backend, test-frontend, test-data-pipeline, test-docker, security]
+    if: always()
+    
+    steps:
+    - name: Notify on success
+      if: ${{ needs.lint.result == 'success' && needs.test-backend.result == 'success' && needs.test-frontend.result == 'success' && needs.test-data-pipeline.result == 'success' && needs.test-docker.result == 'success' && needs.security.result == 'success' }}
+      run: |
+        echo "✅ All tests passed! Ready for deployment."
+    
+    - name: Notify on failure
+      if: ${{ needs.lint.result == 'failure' || needs.test-backend.result == 'failure' || needs.test-frontend.result == 'failure' || needs.test-data-pipeline.result == 'failure' || needs.test-docker.result == 'failure' || needs.security.result == 'failure' }}
+      run: |
+        echo "❌ Some tests failed. Please check the logs."

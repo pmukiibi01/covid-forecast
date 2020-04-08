@@ -1,0 +1,268 @@
+name: Pull Request Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+env:
+  PYTHON_VERSION: '3.9'
+  NODE_VERSION: '18'
+  POSTGRES_PASSWORD: postgres
+  POSTGRES_DB: covid_forecast_test
+
+jobs:
+  # Quick checks for PRs
+  pr-checks:
+    name: PR Validation
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Fetch full history for better analysis
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: dashboard/package-lock.json
+    
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install black flake8 mypy pytest
+        pip install -r requirements.txt
+    
+    - name: Install Node dependencies
+      working-directory: ./dashboard
+      run: npm ci
+    
+    - name: Check Python code formatting
+      run: black --check api/ models/ data_pipeline/ tests/
+    
+    - name: Check Python linting
+      run: flake8 api/ models/ data_pipeline/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
+    
+    - name: Check Python types
+      run: mypy api/ models/ --ignore-missing-imports
+    
+    - name: Check Node.js linting
+      working-directory: ./dashboard
+      run: npm run lint || echo "Linting not configured"
+    
+    - name: Check Node.js build
+      working-directory: ./dashboard
+      run: npm run build
+      env:
+        REACT_APP_API_URL: http://localhost:8000
+
+  # Backend tests for PRs
+  pr-backend-tests:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run unit tests
+      run: |
+        python tests/run_tests.py --type unit
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+        REDIS_URL: redis://localhost:6379
+    
+    - name: Run integration tests
+      run: |
+        python tests/run_tests.py --type integration
+      env:
+        DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/${{ env.POSTGRES_DB }}
+        REDIS_URL: redis://localhost:6379
+
+  # Frontend tests for PRs
+  pr-frontend-tests:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: dashboard/package-lock.json
+    
+    - name: Install dependencies
+      working-directory: ./dashboard
+      run: npm ci
+    
+    - name: Run tests
+      working-directory: ./dashboard
+      run: npm test -- --coverage --watchAll=false
+
+  # Data pipeline tests for PRs
+  pr-data-pipeline-tests:
+    name: Data Pipeline Tests
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install dbt-core dbt-postgres great-expectations
+    
+    - name: Initialize database
+      run: |
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE EXTENSION IF NOT EXISTS postgis;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS surveillance;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS forecasting;"
+        psql -h localhost -U postgres -d ${{ env.POSTGRES_DB }} -c "CREATE SCHEMA IF NOT EXISTS response;"
+    
+    - name: Run dbt tests
+      run: |
+        cd data_pipeline
+        dbt deps
+        dbt run --profiles-dir .
+        dbt test --profiles-dir .
+      env:
+        DBT_PROFILES_DIR: data_pipeline
+        DBT_PROJECT_DIR: data_pipeline
+
+  # Docker build test for PRs
+  pr-docker-test:
+    name: Docker Build Test
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Build API Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: Dockerfile.api
+        push: false
+        tags: covid-forecast-api:pr-test
+    
+    - name: Build Dashboard Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: Dockerfile.dashboard
+        push: false
+        tags: covid-forecast-dashboard:pr-test
+    
+    - name: Test Docker Compose
+      run: |
+        docker-compose config
+
+  # Security scan for PRs
+  pr-security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'table'
+        exit-code: '1'
+        ignore-unfixed: true
+
+  # PR Summary
+  pr-summary:
+    name: PR Summary
+    runs-on: ubuntu-latest
+    needs: [pr-checks, pr-backend-tests, pr-frontend-tests, pr-data-pipeline-tests, pr-docker-test, pr-security]
+    if: always()
+    
+    steps:
+    - name: Check all jobs
+      run: |
+        echo "## PR Validation Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+        echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Code Quality | ${{ needs.pr-checks.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Backend Tests | ${{ needs.pr-backend-tests.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Frontend Tests | ${{ needs.pr-frontend-tests.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Data Pipeline | ${{ needs.pr-data-pipeline-tests.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Docker Build | ${{ needs.pr-docker-test.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Security Scan | ${{ needs.pr-security.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        if [[ "${{ needs.pr-checks.result }}" == "success" && "${{ needs.pr-backend-tests.result }}" == "success" && "${{ needs.pr-frontend-tests.result }}" == "success" && "${{ needs.pr-data-pipeline-tests.result }}" == "success" && "${{ needs.pr-docker-test.result }}" == "success" && "${{ needs.pr-security.result }}" == "success" ]]; then
+          echo "🎉 All checks passed! This PR is ready for review." >> $GITHUB_STEP_SUMMARY
+        else
+          echo "⚠️ Some checks failed. Please review the logs and fix any issues." >> $GITHUB_STEP_SUMMARY
+        fi
