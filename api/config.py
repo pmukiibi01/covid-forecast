@@ -1,49 +1,16 @@
-"""
-Configuration settings for the COVID-19 Surveillance System
-"""
+# Enhanced API Configuration
 
-from pydantic_settings import BaseSettings
-from typing import Optional
-import os
+# Database settings
+DATABASE_URL=postgresql://user:password@localhost:5432/covid_forecast
 
-class Settings(BaseSettings):
-    """Application settings"""
-    
-    # Database settings
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/covid_forecast"
-    
-    # Redis settings
-    redis_url: str = "redis://localhost:6379"
-    
-    # API settings
-    api_host: str = "0.0.0.0"
-    api_port: int = 8000
-    
-    # Environment
-    environment: str = "development"
-    debug: bool = True
-    
-    # Security
-    secret_key: str = "your-secret-key-change-in-production"
-    access_token_expire_minutes: int = 30
-    
-    # External APIs
-    dhis2_api_url: Optional[str] = None
-    dhis2_username: Optional[str] = None
-    dhis2_password: Optional[str] = None
-    
-    # MLflow settings
-    mlflow_tracking_uri: str = "http://localhost:5000"
-    
-    # Kafka settings
-    kafka_bootstrap_servers: str = "localhost:9092"
-    
-    # Monitoring
-    prometheus_port: int = 9090
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
+# Model settings
+MODEL_UPDATE_INTERVAL=3600
+FORECAST_HORIZON_DAYS=14
 
-# Global settings instance
-settings = Settings()
+# Alert settings
+ALERT_THRESHOLD_CASES=100
+ALERT_THRESHOLD_GROWTH_RATE=0.2
+
+# External API settings
+WHO_API_KEY=your_who_api_key_here
+CDC_API_KEY=your_cdc_api_key_here
